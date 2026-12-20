@@ -3,14 +3,17 @@ package com.droiddeck.keybridge;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.Intent;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.inputmethodservice.InputMethodService;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
@@ -66,6 +69,7 @@ public class DroidDeckImeService extends InputMethodService {
     private static final int COL_STD_ON = 0xFF5A4E2A;
     private static final int COL_PASTE_BG = 0xFF24549E;
     private static final int COL_PASTE_ACTIVE = 0xFFC0392B;
+    private static final int COL_FLOAT_BG = 0xFF28486B;
     private static final int COL_TEXT = 0xFFECEFF4;
     private static final int COL_TEXT_DIM = 0xFF8B96AC;
 
@@ -77,15 +81,22 @@ public class DroidDeckImeService extends InputMethodService {
     private int currentPage = PAGE_ALPHA;
     private boolean extExpanded = false;
     private boolean directMode = true; // DD hardware KeyEvent direct mode
+    private boolean floatingMode = false;
+    private int floatingShiftRefCount = 0;
 
+    private FrameLayout imeRootWrapper;
+    private View floatingStubView;
     private LinearLayout rootLayout;
     private LinearLayout extTrayContainer;
     private LinearLayout alphaContainer;
     private LinearLayout symbolContainer;
     private LinearLayout fnContainer;
 
+    private FloatingOverlayController floatingOverlay;
+
     private TextView modeBadgeView;
     private TextView pasteBtnView;
+    private TextView floatBtnView;
     private TextView extToggleView;
     private TextView shiftKeyView;
     private TextView ctrlKeyView;
@@ -150,6 +161,16 @@ public class DroidDeckImeService extends InputMethodService {
         boolean isLandscape = getResources().getConfiguration().orientation
                 == Configuration.ORIENTATION_LANDSCAPE;
 
+        imeRootWrapper = new FrameLayout(this);
+        imeRootWrapper.setBackgroundColor(Color.TRANSPARENT);
+
+        floatingStubView = new View(this);
+        floatingStubView.setBackgroundColor(Color.TRANSPARENT);
+        floatingStubView.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 1));
+        floatingStubView.setVisibility(View.GONE);
+        imeRootWrapper.addView(floatingStubView);
+
         rootLayout = new LinearLayout(this);
         rootLayout.setOrientation(LinearLayout.VERTICAL);
         rootLayout.setBackgroundColor(COL_BG);
@@ -163,7 +184,7 @@ public class DroidDeckImeService extends InputMethodService {
         int padBottom = dp(isLandscape ? 5 : 8);
         rootLayout.setPadding(padH, padTop, padH, padBottom);
 
-        // Row 0: Clean 5-button toolbar (Mode + Paste + Expand Tray + IME Switcher + Hide)
+        // Row 0: Clean 6-button toolbar (Mode + Paste + Float + Expand Tray + IME Switcher + Hide)
         rootLayout.addView(buildToolbar(isLandscape));
 
         // Collapsible Extension Tray (Shortcuts + Ctrl/Alt + Home/End + Arrows)
@@ -180,8 +201,24 @@ public class DroidDeckImeService extends InputMethodService {
         rootLayout.addView(symbolContainer);
         rootLayout.addView(fnContainer);
 
+        imeRootWrapper.addView(rootLayout, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        applyFloatingHostCollapseState();
         refreshUiStates();
-        return rootLayout;
+        return imeRootWrapper;
+    }
+
+    @Override
+    public void onComputeInsets(Insets outInsets) {
+        super.onComputeInsets(outInsets);
+        if (floatingMode && getWindow() != null && getWindow().getWindow() != null) {
+            int decorH = getWindow().getWindow().getDecorView().getHeight();
+            outInsets.contentTopInsets = decorH;
+            outInsets.visibleTopInsets = decorH;
+            outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION;
+            outInsets.touchableRegion.setEmpty();
+        }
     }
 
     @Override
@@ -202,6 +239,10 @@ public class DroidDeckImeService extends InputMethodService {
         } else {
             directMode = true;
         }
+        applyFloatingHostCollapseState();
+        if (floatingMode && floatingOverlay != null) {
+            floatingOverlay.refreshConnectionIndicator();
+        }
         refreshUiStates();
     }
 
@@ -211,7 +252,117 @@ public class DroidDeckImeService extends InputMethodService {
         cancelActiveLongPress();
         backspaceHeld = false;
         handler.removeCallbacks(backspaceRepeat);
+        if (floatingOverlay != null) {
+            if (finishingInput) {
+                exitFloatingMode(false);
+            } else {
+                floatingOverlay.releaseAllHeldKeys();
+                floatingShiftRefCount = 0;
+            }
+        }
         super.onFinishInputView(finishingInput);
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (floatingMode && floatingOverlay != null) {
+            boolean isLand = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE;
+            floatingOverlay.onOrientationChanged(isLand);
+        }
+    }
+
+    @Override
+    public void onDestroy() {
+        exitFloatingMode(false);
+        super.onDestroy();
+    }
+
+    private void ensureFloatingOverlay() {
+        if (floatingOverlay != null) return;
+        floatingOverlay = new FloatingOverlayController(this, new FloatingOverlayController.Callback() {
+            @Override
+            public void onFloatingKeyDown(FloatingKeyConfig.KeySpec spec) {
+                sendFloatingKeyDown(spec);
+            }
+
+            @Override
+            public void onFloatingKeyUp(FloatingKeyConfig.KeySpec spec) {
+                sendFloatingKeyUp(spec);
+            }
+
+            @Override
+            public void onRestoreFullKeyboard() {
+                exitFloatingMode(false);
+            }
+
+            @Override
+            public void onCloseFloatingAndHide() {
+                exitFloatingMode(true);
+            }
+
+            @Override
+            public boolean isInputConnected() {
+                return getCurrentInputConnection() != null;
+            }
+
+            @Override
+            public boolean isDirectMode() {
+                return directMode;
+            }
+        });
+    }
+
+    private void enterFloatingMode() {
+        if (!Settings.canDrawOverlays(this)) {
+            toast("请先开启「显示在其他应用上层」权限后再使用悬浮按键");
+            try {
+                Intent intent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:" + getPackageName()));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(intent);
+            } catch (Exception e) {
+                toast("请打开 DroidDeck KeyBridge 应用开启悬浮窗权限");
+            }
+            return;
+        }
+        cancelPasteSilently();
+        cancelActiveLongPress();
+        backspaceHeld = false;
+        handler.removeCallbacks(backspaceRepeat);
+
+        ensureFloatingOverlay();
+        floatingMode = true;
+        applyFloatingHostCollapseState();
+
+        boolean isLand = getResources().getConfiguration().orientation
+                == Configuration.ORIENTATION_LANDSCAPE;
+        floatingOverlay.show(isLand);
+    }
+
+    private void exitFloatingMode(boolean hideIme) {
+        if (floatingOverlay != null) {
+            floatingOverlay.hide();
+        }
+        floatingShiftRefCount = 0;
+        floatingMode = false;
+        applyFloatingHostCollapseState();
+        refreshUiStates();
+        if (hideIme) {
+            requestHideSelf(0);
+        }
+    }
+
+    private void applyFloatingHostCollapseState() {
+        if (rootLayout != null) {
+            rootLayout.setVisibility(floatingMode ? View.GONE : View.VISIBLE);
+        }
+        if (floatingStubView != null) {
+            floatingStubView.setVisibility(floatingMode ? View.VISIBLE : View.GONE);
+        }
+        if (imeRootWrapper != null) {
+            imeRootWrapper.requestLayout();
+        }
     }
 
     private void cancelActiveLongPress() {
@@ -222,7 +373,7 @@ public class DroidDeckImeService extends InputMethodService {
     }
 
     /**
-     * Compact 5-button toolbar without cramped scrolling pills.
+     * Compact 6-button toolbar without cramped scrolling pills.
      */
     private View buildToolbar(boolean isLandscape) {
         LinearLayout bar = new LinearLayout(this);
@@ -234,7 +385,7 @@ public class DroidDeckImeService extends InputMethodService {
         bar.setLayoutParams(lp);
 
         // 1. Mode indicator / toggle
-        modeBadgeView = makeToolbarButton("DD直通", 1.05f, COL_DD_ON, isLandscape);
+        modeBadgeView = makeToolbarButton("DD直通", 1.00f, COL_DD_ON, isLandscape);
         modeBadgeView.setOnClickListener(v -> {
             directMode = !directMode;
             refreshUiStates();
@@ -243,20 +394,27 @@ public class DroidDeckImeService extends InputMethodService {
         bar.addView(modeBadgeView);
 
         // 2. Paste clipboard (types ASCII via KeyEvents)
-        pasteBtnView = makeToolbarButton("粘贴剪贴板", 1.50f, COL_PASTE_BG, isLandscape);
+        pasteBtnView = makeToolbarButton(isLandscape ? "粘贴剪贴板" : "粘贴",
+                isLandscape ? 1.30f : 0.90f, COL_PASTE_BG, isLandscape);
         pasteBtnView.setOnClickListener(v -> onPasteClipboardClicked());
         bar.addView(pasteBtnView);
 
-        // 3. Collapsible desktop extension tray toggle (Ctrl/Alt/Arrows/Shortcuts)
-        extToggleView = makeToolbarButton("扩展 ▾", 1.15f, COL_KEY_FN, isLandscape);
+        // 3. Floating button overlay mode
+        floatBtnView = makeToolbarButton("悬浮", 0.90f, COL_FLOAT_BG, isLandscape);
+        floatBtnView.setOnClickListener(v -> enterFloatingMode());
+        bar.addView(floatBtnView);
+
+        // 4. Collapsible desktop extension tray toggle (Ctrl/Alt/Arrows/Shortcuts)
+        extToggleView = makeToolbarButton("扩展 ▾", 1.08f, COL_KEY_FN, isLandscape);
         extToggleView.setOnClickListener(v -> {
             extExpanded = !extExpanded;
             refreshUiStates();
         });
         bar.addView(extToggleView);
 
-        // 4. Switch IME picker
-        TextView imeBtn = makeToolbarButton("切输入法", 1.15f, COL_KEY_FN, isLandscape);
+        // 5. Switch IME picker
+        TextView imeBtn = makeToolbarButton(isLandscape ? "切输入法" : "切法",
+                isLandscape ? 1.05f : 0.85f, COL_KEY_FN, isLandscape);
         imeBtn.setOnClickListener(v -> {
             InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
             if (imm != null) {
@@ -265,8 +423,8 @@ public class DroidDeckImeService extends InputMethodService {
         });
         bar.addView(imeBtn);
 
-        // 5. Hide keyboard button
-        TextView hideBtn = makeToolbarButton("收起", 0.75f, COL_KEY_FN, isLandscape);
+        // 6. Hide keyboard button
+        TextView hideBtn = makeToolbarButton("收起", 0.78f, COL_KEY_FN, isLandscape);
         hideBtn.setOnClickListener(v -> requestHideSelf(0));
         bar.addView(hideBtn);
 
@@ -841,6 +999,8 @@ public class DroidDeckImeService extends InputMethodService {
             setKeyBg(tv, directMode ? COL_DD_ON : COL_STD_ON);
         } else if (tv == pasteBtnView) {
             setKeyBg(tv, pasting ? COL_PASTE_ACTIVE : COL_PASTE_BG);
+        } else if (tv == floatBtnView) {
+            setKeyBg(tv, COL_FLOAT_BG);
         } else if (tv == extToggleView) {
             setKeyBg(tv, extToggleColor());
         } else {
@@ -886,7 +1046,11 @@ public class DroidDeckImeService extends InputMethodService {
             setKeyBg(modeBadgeView, directMode ? COL_DD_ON : COL_STD_ON);
         }
         if (pasteBtnView != null) {
-            pasteBtnView.setText(pasting ? "停止粘贴" : "粘贴剪贴板");
+            boolean isLand = getResources().getConfiguration().orientation
+                    == Configuration.ORIENTATION_LANDSCAPE;
+            pasteBtnView.setText(pasting
+                    ? (isLand ? "停止粘贴" : "停止")
+                    : (isLand ? "粘贴剪贴板" : "粘贴"));
             setKeyBg(pasteBtnView, pasting ? COL_PASTE_ACTIVE : COL_PASTE_BG);
         }
         if (extToggleView != null) {
@@ -928,6 +1092,67 @@ public class DroidDeckImeService extends InputMethodService {
     }
 
     // ==================== Core Key Dispatch Logic ====================
+
+    private void sendFloatingKeyDown(FloatingKeyConfig.KeySpec spec) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) {
+            if (floatingOverlay != null) {
+                floatingOverlay.refreshConnectionIndicator();
+            }
+            return;
+        }
+        long now = SystemClock.uptimeMillis();
+        if (spec.isModifier) {
+            ic.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, spec.keyCode, 0, 0));
+            return;
+        }
+        if (directMode) {
+            if (spec.shift) {
+                if (floatingShiftRefCount == 0) {
+                    ic.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_SHIFT_LEFT, 0, 0));
+                }
+                floatingShiftRefCount++;
+            }
+            int mainMeta = (!spec.shift && (spec.bypassSoftControl || AsciiKeyMapper.isSoftControl(spec.keyCode)))
+                    ? KeyEvent.META_SHIFT_ON : 0;
+            ic.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, spec.keyCode, 0, mainMeta));
+        } else {
+            int meta = spec.shift ? (KeyEvent.META_SHIFT_ON | KeyEvent.META_SHIFT_LEFT_ON) : 0;
+            int code = spec.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER ? KeyEvent.KEYCODE_ENTER : spec.keyCode;
+            ic.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0, meta));
+        }
+    }
+
+    private void sendFloatingKeyUp(FloatingKeyConfig.KeySpec spec) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) {
+            floatingShiftRefCount = 0;
+            if (floatingOverlay != null) {
+                floatingOverlay.refreshConnectionIndicator();
+            }
+            return;
+        }
+        long now = SystemClock.uptimeMillis();
+        if (spec.isModifier) {
+            ic.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, spec.keyCode, 0, 0));
+            return;
+        }
+        if (directMode) {
+            int mainMeta = (!spec.shift && (spec.bypassSoftControl || AsciiKeyMapper.isSoftControl(spec.keyCode)))
+                    ? KeyEvent.META_SHIFT_ON : 0;
+            ic.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, spec.keyCode, 0, mainMeta));
+            if (spec.shift && floatingShiftRefCount > 0) {
+                floatingShiftRefCount--;
+                if (floatingShiftRefCount == 0) {
+                    ic.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_SHIFT_LEFT, 0, 0));
+                }
+            }
+        } else {
+            int meta = spec.shift ? (KeyEvent.META_SHIFT_ON | KeyEvent.META_SHIFT_LEFT_ON) : 0;
+            int code = spec.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER ? KeyEvent.KEYCODE_ENTER : spec.keyCode;
+            ic.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, code, 0, meta));
+        }
+    }
 
     private void sendChar(char c) {
         InputConnection ic = getCurrentInputConnection();
